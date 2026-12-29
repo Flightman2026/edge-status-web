@@ -545,9 +545,11 @@ wss.on('connection', (ws, req) => {
   let buf = Buffer.alloc(0);
   let remote = null;
   let headerDone = false;
+  let pendingChunks = [];
+  let pendingBytes = 0;
   let resumeTimer = null;
 
-  function fail() { try { ws.close(); } catch {} if (remote) remote.destroy(); }
+  function fail() { pendingChunks = []; try { ws.close(); } catch {} if (remote) remote.destroy(); }
 
   ws.on('message', (data) => {
     const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
@@ -558,6 +560,12 @@ wss.on('connection', (ws, req) => {
           try { ws._socket.pause(); } catch {}
           remote.once('drain', () => { try { ws._socket.resume(); } catch {} });
         }
+      } else if (!remote) {
+        // Buffer early post-header frames (e.g. Shadowrocket sends VLESS header
+        // in frame 1 and TLS ClientHello in frame 2 before TCP connect finishes).
+        pendingBytes += chunk.length;
+        if (pendingBytes > 1024 * 1024) return fail();
+        pendingChunks.push(chunk);
       }
       return;
     }
@@ -603,6 +611,13 @@ wss.on('connection', (ws, req) => {
       ws.send(Buffer.from([0, 0]));
       if (proxyRest && proxyRest.length && ws.readyState === ws.OPEN) ws.send(proxyRest);
       if (rest.length) remote.write(rest);
+      if (pendingChunks.length) {
+        for (const p of pendingChunks) {
+          if (remote.writable) remote.write(p);
+        }
+        pendingChunks = [];
+        pendingBytes = 0;
+      }
       remote.on('data', (d) => {
         if (ws.readyState !== ws.OPEN) return;
         ws.send(d);
